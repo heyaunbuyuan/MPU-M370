@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "cmsis_os.h"
 #include "i2c.h"
 #include "tim.h"
 #include "gpio.h"
@@ -33,15 +34,15 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-typedef struct{
-	uint16_t last_count;
-	uint16_t current_count;
-	volatile int32_t total_count;
-  int32_t last_total_count;
-  float speed;
-  float angle;
-	float angle_display;
-}encoder;
+//typedef struct{
+//	uint16_t last_count;
+//	uint16_t current_count;
+//	volatile int32_t total_count;
+//  int32_t last_total_count;
+//  float speed;
+//  float angle;
+//	float angle_display;
+//}encoder;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -58,7 +59,7 @@ typedef struct{
 
 /* USER CODE BEGIN PV */
 // 姿态角（来自MPU6050 DMP）
-float pitch,roll,yaw;
+
 
 // 电机编码器状态结构体实例
 encoder motor1,motor2;
@@ -76,50 +77,8 @@ float set_speed_1,set_angle_1,set_speed_2,set_angle_2;
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
+void MX_FREERTOS_Init(void);
 /* USER CODE BEGIN PFP */
-
-float cal_speed(encoder *motor)
-{
-  // 根据传入电机对象选择对应编码器计数器
-  if(motor == &motor1)
-  {
-    motor->current_count = __HAL_TIM_GET_COUNTER(&htim1);
-  }
-  else if(motor == &motor2)
-  {
-    motor->current_count = __HAL_TIM_GET_COUNTER(&htim2);
-  }
-
-  // 总计数 = 溢出累计值 + 当前计数器值
-  int32_t count_total = motor->total_count + motor->current_count;
-
-  // 本次采样增量计数
-  int32_t count_diff = count_total - motor->last_total_count;
-
-  // 保存本次总计数用于下次差分
-  motor->last_total_count = count_total;
-
-  // 速度换算（当前常数对应你的采样周期与减速比/编码器线数配置）
-  motor->speed = (float)count_diff * 6000.0f / 1768.0f; // 0.01s 时间间隔
-
-  // 角度累计（连续角，可超过360）
-  motor->angle += (float)count_diff * 360.0f / 1768.0f;
-
-  // 显示角限制在 [0, 360)
-  motor->angle_display = motor->angle;
-  while(motor->angle_display > 360.0f)
-  {
-    motor->angle_display -= 360.0f;
-  }
-  while(motor->angle_display < 0)
-  {
-    motor->angle_display += 360.0f;
-  }
-
-  return motor->speed;
-}
-
-
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -160,6 +119,7 @@ int main(void)
   MX_TIM2_Init();
   MX_TIM3_Init();
   MX_TIM1_Init();
+  MX_I2C2_Init();
   /* USER CODE BEGIN 2 */
   MPU6050_DMP_init();
 	HAL_TIM_Base_Start_IT(&htim3);
@@ -179,116 +139,31 @@ int main(void)
   PID_init(&P_motor2_s,PID_POSITION,PID2_s,999,800);
   PID_init(&P_motor1_p,PID_POSITION,PID1_p,300,200);
   PID_init(&P_motor2_p,PID_POSITION,PID2_p,300,200);
-	
-  int pwm1 = 0,pwm2 = 0;
+
+		__HAL_TIM_SET_COMPARE(&htim3,TIM_CHANNEL_1,0);
+		__HAL_TIM_SET_COMPARE(&htim3,TIM_CHANNEL_2,0);
   /* USER CODE END 2 */
+
+  /* Init scheduler */
+  osKernelInitialize();  /* Call init function for freertos objects (in cmsis_os2.c) */
+  MX_FREERTOS_Init();
+
+  /* Start scheduler */
+  osKernelStart();
+
+  /* We should never get here as control is now taken by the scheduler */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-		__HAL_TIM_SET_COMPARE(&htim3,TIM_CHANNEL_1,0);
-		__HAL_TIM_SET_COMPARE(&htim3,TIM_CHANNEL_2,0);
+
 
   while (1)
   {
-    // yaw连续化状态变量（静态局部变量，程序运行期间保持）
-    static uint8_t yaw_inited = 0;
-    static float yaw_last = 0.0f;
-    static float yaw_cont = 0.0f;
-
-    // 读取MPU6050姿态角（当前写法未判断返回值）
-    MPU6050_DMP_Get_Date(&pitch, &roll, &yaw);
-
-    // yaw解包：把[-180,180]回卷角转换成连续角
-    if (!yaw_inited)
-    {
-        // 首次进入时初始化
-        yaw_last = yaw;
-        yaw_cont = yaw;
-        yaw_inited = 1;
-    }
-    else
-    {
-        // 相邻两次yaw差值
-        float dyaw = yaw - yaw_last;
-
-        // 处理跨越±180边界导致的跳变
-        if (dyaw > 180.0f)  dyaw -= 360.0f;
-        if (dyaw < -180.0f) dyaw += 360.0f;
-
-        // 连续角累加
-        yaw_cont += dyaw;
-
-        // 更新上一帧yaw
-        yaw_last = yaw;
-    }
-
-    // 位置环目标：电机1跟随pitch，电机2跟随连续yaw
-    set_angle_1 = pitch;
-    set_angle_2 = yaw_cont;
-
-    // 外环（位置环）输出速度目标
-    PID_calc(&P_motor1_p, motor1.angle, set_angle_1);
-    PID_calc(&P_motor2_p, motor2.angle, set_angle_2);
-    set_speed_1 = P_motor1_p.out;
-    set_speed_2 = P_motor2_p.out;
-
-    // 位置误差死区：误差很小时将速度目标置零，抑制抖动
-    if (fabsf(set_angle_1 - motor1.angle) < 2.0f)
-    {
-        set_speed_1 = 0.0f;
-    }
-    if (fabsf(set_angle_2 - motor2.angle) < 3.0f)
-    {
-        set_speed_2 = 0.0f;
-    }
-
-    // 内环（速度环）输出PWM控制量
-    PID_calc(&P_motor1_s, motor1.speed, set_speed_1);
-    PID_calc(&P_motor2_s, motor2.speed, set_speed_2);
-
-    // 将PID输出转为PWM占空比
-    pwm1 = (int)P_motor1_s.out;
-    pwm2 = (int)P_motor2_s.out;
-
-    // 电机1方向与PWM输出
-    if (pwm1 > 0)
-    {
-        HAL_GPIO_WritePin(GPIOA, Motor1_IN1_Pin, GPIO_PIN_SET);
-        HAL_GPIO_WritePin(GPIOA, Motor1_IN2_Pin, GPIO_PIN_RESET);
-        __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, pwm1);
-    }
-    else if (pwm1 < 0)
-    {
-        HAL_GPIO_WritePin(GPIOA, Motor1_IN2_Pin, GPIO_PIN_SET);
-        HAL_GPIO_WritePin(GPIOA, Motor1_IN1_Pin, GPIO_PIN_RESET);
-        __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, -pwm1);
-    }
-    else
-    {
-        __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0);
-    }
-
-    // 电机2方向与PWM输出
-    if (pwm2 > 0)
-    {
-        HAL_GPIO_WritePin(GPIOA, Motor2_IN1_Pin, GPIO_PIN_SET);
-        HAL_GPIO_WritePin(GPIOA, Motor2_IN2_Pin, GPIO_PIN_RESET);
-        __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, pwm2);
-    }
-    else if (pwm2 < 0)
-    {
-        HAL_GPIO_WritePin(GPIOA, Motor2_IN2_Pin, GPIO_PIN_SET);
-        HAL_GPIO_WritePin(GPIOA, Motor2_IN1_Pin, GPIO_PIN_RESET);
-        __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, -pwm2);
-    }
-    else
-    {
-        __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0);
-    }
+		
   }
-  /* USER CODE END WHILE */
+    /* USER CODE END WHILE */
 
-  /* USER CODE BEGIN 3 */
+    /* USER CODE BEGIN 3 */
   /* USER CODE END 3 */
 }
 
@@ -345,6 +220,7 @@ void SystemClock_Config(void)
   */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
+  /* USER CODE BEGIN Callback 0 */
   // TIM1更新中断：用于扩展编码器计数（处理16位计数器溢出）
   if(htim == &htim1)
   {
@@ -380,17 +256,15 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   }
 
   // TIM3周期中断：定时更新速度与角度估计
-  if(htim == &htim3)
-  {
-    cal_speed(&motor1);
-    cal_speed(&motor2);
-  }
 
-  // 系统滴答（若启用TIM4作为时基）
+  /* USER CODE END Callback 0 */
   if (htim->Instance == TIM4)
   {
     HAL_IncTick();
   }
+  /* USER CODE BEGIN Callback 1 */
+
+  /* USER CODE END Callback 1 */
 }
 
 /**

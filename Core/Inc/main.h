@@ -31,17 +31,37 @@ extern "C" {
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "cmsis_os.h"
 /* USER CODE END Includes */
 
 /* Exported types ------------------------------------------------------------*/
 /* USER CODE BEGIN ET */
-
+typedef struct{
+	uint16_t last_count;
+	uint16_t current_count;
+	volatile int32_t total_count;
+  int32_t last_total_count;
+  float speed;
+  float angle;
+	float angle_display;
+}encoder;
+typedef struct{
+	float pitch;
+	float roll;
+	float yaw;
+}mpudata;
+typedef struct{
+	float motor1_speed;
+  float motor1_angle;
+	float motor2_speed;
+	float motor2_angle;
+}PIDData;
 /* USER CODE END ET */
 
 /* Exported constants --------------------------------------------------------*/
 /* USER CODE BEGIN EC */
-
+extern osMessageQueueId_t MPU_DataHandle;
+extern osMessageQueueId_t PID_DataHandle;
 /* USER CODE END EC */
 
 /* Exported macro ------------------------------------------------------------*/
